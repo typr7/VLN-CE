@@ -1,3 +1,4 @@
+import math
 from numbers import Number
 from typing import Any, Optional, Union
 
@@ -51,14 +52,26 @@ class TruncatedNormal(nn.Module):
         else:
             assert (scale >= 0.0).all(), "scale is negative"
 
-        self._normal = Normal(loc, scale, validate_args=validate_args)
         self._loc = loc
-        self._scale = scale
-        self._smin = smin
-        self._smax = smax
+        self._scale = (
+            torch.full_like(loc, float(scale))
+            if isinstance(scale, Number)
+            else scale
+        )
+        self._normal = Normal(loc, self._scale, validate_args=validate_args)
+        self._smin = float(smin)
+        self._smax = float(smax)
+        self._smin_tensor = torch.as_tensor(
+            self._smin, dtype=loc.dtype, device=loc.device
+        )
+        self._smax_tensor = torch.as_tensor(
+            self._smax, dtype=loc.dtype, device=loc.device
+        )
         self._unbounded = self._smin == -np.inf and self._smax == np.inf
-        self.A = 1 / (self._scale * np.sqrt(2 * np.pi))
-        self.Z = self._normal.cdf(self._smax) - self._normal.cdf(self._smin)
+        self.A = 1 / (self._scale * math.sqrt(2 * math.pi))
+        self.Z = self._normal.cdf(self._smax_tensor) - self._normal.cdf(
+            self._smin_tensor
+        )
         self.support = constraints.interval(self._smin, self._smax)
         self._init_mean_variance_entropy()
 
@@ -67,9 +80,12 @@ class TruncatedNormal(nn.Module):
         https://github.com/olmjo/RcppTN
         https://en.wikipedia.org/wiki/Truncated_normal_distribution
         """
-        standard_normal = Normal(0.0, 1.0)
-        standard_normal.pdf = lambda x: (np.e ** (-0.5 * (x ** 2))) / np.sqrt(
-            2 * np.pi
+        standard_normal = Normal(
+            torch.zeros((), dtype=self._loc.dtype, device=self._loc.device),
+            torch.ones((), dtype=self._loc.dtype, device=self._loc.device),
+        )
+        standard_normal.pdf = lambda x: torch.exp(-0.5 * (x ** 2)) / math.sqrt(
+            2 * math.pi
         )
         alpha = (self._smin - self._loc) / self._scale
         beta = (self._smax - self._loc) / self._scale
@@ -89,7 +105,7 @@ class TruncatedNormal(nn.Module):
         t2 = ((beta_pdf - alpha_pdf) / standard_Z) ** 2
         self._variance = (self._scale ** 2) * (1 - t1 - t2)
 
-        self._entropy = 0.5 * np.log(2 * np.pi * np.e)
+        self._entropy = 0.5 * math.log(2 * math.pi * math.e)
         self._entropy += torch.log(self._scale * standard_Z)
         self._entropy += (alpha * alpha_pdf - beta * beta_pdf) / (
             2 * standard_Z
@@ -124,16 +140,18 @@ class TruncatedNormal(nn.Module):
         return samples
 
     def log_prob(self, value: Union[float, Tensor]) -> Tensor:
+        if isinstance(value, Number):
+            value = torch.as_tensor(
+                value, dtype=self._loc.dtype, device=self._loc.device
+            )
+
         if self._unbounded:
             return self._normal.log_prob(value)
 
         msg = "value is out of truncation range and has an undefined log_prob."
-        if isinstance(value, Number):
-            assert value >= self._smin and value <= self._smax, msg
-        else:
-            assert (value >= self._smin).all() and (
-                value <= self._smax
-            ).all(), msg
+        assert (value >= self._smin).all() and (
+            value <= self._smax
+        ).all(), msg
 
         normal_prob_density = self.A * np.e ** (
             -0.5 * ((value - self._loc) / self._scale) ** 2
